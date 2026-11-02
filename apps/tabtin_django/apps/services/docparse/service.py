@@ -562,13 +562,13 @@ class DocParseService:
             effective_vision_model = vision_model or VISION_MODEL_DEFAULT
 
             if mime == "application/pdf":
-                # selected_model_id 已冻结在父 Worker 的 Job 快照中，但当前
-                # streaming PDF 尚无父进程 Vision/OCR 阶段。子进程必须继续
-                # 只做 native extraction，不能接收 UUID、凭证、计费或 LLM。
+                # 子进程只做 native extraction（DB/计费/LLM 不可达）；扫描页
+                # 由父进程 vision_fallback 补扫（见 _stream_parse_pdf）。
                 _stream_parse_pdf(
                     parsed_doc, local_path, effective_vision_model, already_done,
                     import_job_id=import_job_id,
                     import_job_task_id=import_job_task_id,
+                    selected_model_id=selected_model_id,
                 )
             else:
                 _stream_parse_generic(
@@ -1928,14 +1928,26 @@ def _stream_parse_pdf(
     *,
     import_job_id: str = "",
     import_job_task_id: str = "",
+    selected_model_id: str | None = None,
 ) -> None:
-    """逐批解析 PDF，每页独立写入 DB（带事务）。"""
+    """逐批解析 PDF，每页独立写入 DB（带事务）。
+
+    扫描件兜底：子进程对无文字层页产出 ``skipped_scan`` 占位；父进程在
+    持久化前对占位页跑 Vision OCR（vision_fallback 模块）。Vision 不可用
+    时保留占位（与历史行为一致），不阻断主流程。
+    """
     import fitz
 
     from apps.services.docparse.pdf_subprocess import (
         parse_pdf_page_batch_in_subprocess,
         pdf_child_batch_size,
     )
+    from apps.services.docparse.vision_fallback import (
+        run_vision_fallback_for_batch,
+        vision_fallback_available,
+    )
+
+    vision_ready = vision_fallback_available(selected_model_id)
 
     user_id, organization_id = _resolve_billing_context(parsed_doc)
     file_size = os.path.getsize(file_path)
@@ -1986,6 +1998,14 @@ def _stream_parse_pdf(
             user_id=user_id,
             organization_id=organization_id,
         )
+        if vision_ready:
+            batch_results = run_vision_fallback_for_batch(
+                file_path=file_path,
+                batch_results=batch_results,
+                user_id=user_id,
+                organization_id=organization_id,
+                selected_model_id=selected_model_id,
+            )
         for page_result in batch_results:
             page_num = page_result.page_number
             if any(
