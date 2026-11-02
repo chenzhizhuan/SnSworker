@@ -13,6 +13,40 @@ from apps.services.llm.services.types import UsageBreakdown, CallTelemetry
 
 logger = logging.getLogger(__name__)
 
+
+def _try_parse_json_object(raw: str) -> dict | list | None:
+    """容错解析模型返回的 JSON 文本。
+
+    Qwen 系 VLM 常见行为：合法 JSON 但裹 markdown fence（```json … ```），
+    或前后带说明文字。依次尝试：直接解析 → 剥 fence → 截取首尾花括号子串。
+    全部失败返回 None（由上层 validator 报错）。
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # 剥 markdown fence：```json\n{...}\n``` 或 ```\n{...}\n```
+    if text.startswith("```"):
+        stripped = text.split("\n", 1)[1] if "\n" in text else text[3:]
+        stripped = stripped.rsplit("```", 1)[0].strip()
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            text = stripped
+    # 截取首个 { 到末个 } / 首个 [ 到末个 ] 的子串
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = text.find(open_ch)
+        end = text.rfind(close_ch)
+        if start >= 0 and end > start:
+            try:
+                return json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
 if TYPE_CHECKING:
     from apps.services.llm.services._runtime.invocation import SceneInvocationContext
 
@@ -189,6 +223,11 @@ def parse(
         max_tokens=8192,
         temperature=0.1,
     )
+    if response_format == "json_object":
+        # 上游原生 guided decoding（OpenAI / vLLM 均支持 json_object），
+        # 与 prompt 约束双保险；不支持的渠道会报错，由 VisionParser 重试
+        # 降级兑底（返回 error chunk 不阻断解析）。
+        _chat_kwargs["response_format"] = "json_object"
 
     image_count = len(image) if isinstance(image, list) else 1
     estimated_input_tokens = max(0, len(prompt_text or "") // 4) + image_count * 1024
@@ -290,11 +329,8 @@ def parse(
         usage_data = {}
 
     if response_format == "json_object" and isinstance(raw_content, str):
-        try:
-            parsed = json.loads(raw_content)
-            content_out = parsed
-        except json.JSONDecodeError:
-            content_out = raw_content
+        parsed = _try_parse_json_object(raw_content)
+        content_out = parsed if parsed is not None else raw_content
     else:
         content_out = raw_content
 
