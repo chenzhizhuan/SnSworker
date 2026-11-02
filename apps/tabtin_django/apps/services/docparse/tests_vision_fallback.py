@@ -75,20 +75,6 @@ class _FakeFitz(types.ModuleType):
         return self._fake_doc
 
 
-def _fake_doc_of(pages: list[mock.MagicMock]):
-    doc = mock.MagicMock()
-    doc.__len__ = mock.MagicMock(return_value=len(pages))
-    doc.__getitem__ = mock.MagicMock(side_effect=lambda i: pages[i])
-    return doc
-
-
-def _fake_page(w: float = 595, h: float = 842) -> mock.MagicMock:
-    page = mock.MagicMock()
-    page.rect.width = w
-    page.rect.height = h
-    return page
-
-
 class PageNeedsFallbackTests(SimpleTestCase):
     def test_placeholder_page_detected(self):
         self.assertTrue(vision_fallback.page_needs_vision_fallback(_placeholder_page(1)))
@@ -103,29 +89,32 @@ class PageNeedsFallbackTests(SimpleTestCase):
 
 class RunVisionFallbackTests(SimpleTestCase):
     def _run(self, batch_results, extract_return=None, extract_side_effect=None):
-        fake_page = _fake_page()
-        fake_doc = _fake_doc_of([fake_page, fake_page])
+        fake_page = mock.MagicMock()
+        fake_page.rect.width = 595
+        fake_page.rect.height = 842
+        fake_doc = mock.MagicMock()
+        fake_doc.__len__ = mock.MagicMock(return_value=2)
+        fake_doc.__getitem__ = mock.MagicMock(return_value=fake_page)
         fake_fitz = _FakeFitz(fake_doc)
 
-        with mock.patch.object(sys, "modules", {**sys.modules, "fitz": fake_fitz}):
-            if extract_side_effect is not None:
-                patcher = mock.patch(
-                    "apps.services.docparse.parsers.pdf_parser.PDFParser._extract_via_vision",
-                    side_effect=extract_side_effect,
-                )
-            else:
-                patcher = mock.patch(
-                    "apps.services.docparse.parsers.pdf_parser.PDFParser._extract_via_vision",
-                    return_value=extract_return,
-                )
-            with patcher as extract_mock:
-                result = vision_fallback.run_vision_fallback_for_batch(
-                    file_path="/tmp/fake.pdf",
-                    batch_results=batch_results,
-                    user_id="u1",
-                    organization_id="o1",
-                    selected_model_id=None,
-                )
+        if extract_side_effect is not None:
+            extract_patcher = mock.patch(
+                "apps.services.docparse.parsers.pdf_parser.PDFParser._extract_via_vision",
+                side_effect=extract_side_effect,
+            )
+        else:
+            extract_patcher = mock.patch(
+                "apps.services.docparse.parsers.pdf_parser.PDFParser._extract_via_vision",
+                return_value=extract_return,
+            )
+        with mock.patch.dict(sys.modules, {"fitz": fake_fitz}), extract_patcher as extract_mock:
+            result = vision_fallback.run_vision_fallback_for_batch(
+                file_path="/tmp/fake.pdf",
+                batch_results=batch_results,
+                user_id="u1",
+                organization_id="o1",
+                selected_model_id=None,
+            )
         return result, extract_mock
 
     def test_scanned_page_replaced_with_ocr(self):
