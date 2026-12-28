@@ -117,5 +117,64 @@ class TestBeatEntrypoint(unittest.TestCase):
         self.assertEqual(argv[:3], ['-A', 'tabtin', 'beat'])
 
 
+class TestBeatEntrypointMount(unittest.TestCase):
+    """web 部署形态必须让 beat 用仓库里的 entrypoint，而不是镜像里烘焙的旧副本。
+
+    去掉 --pidfile 只是一行脚本改动；为它全量重建 django 镜像会把
+    requirements.txt 的版本区间一次性解析到最新（线上镜像与依赖已稳定运行数周），
+    引入与本修复无关的依赖漂移。故 beat 以只读 bind-mount 覆盖 entrypoint，
+    与 community-assets/postgres-entrypoint.sh 的既有做法一致。
+    """
+
+    MOUNT_TARGET = '/app/apps/tabtin_django/docker-entrypoint.sh'
+
+    def setUp(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest('PyYAML 不可用，无法解析 compose')
+        self.compose_path = DJANGO_DIR.parents[1] / 'compose.web.yaml'
+        self.assertTrue(self.compose_path.exists(), f'compose 不存在: {self.compose_path}')
+
+    def _beat_volumes(self):
+        import yaml
+
+        class ComposeLoader(yaml.SafeLoader):
+            """Compose 规范扩展标签：!override / !reset 取其原值即可。"""
+
+        for tag in ('!override', '!reset'):
+            ComposeLoader.add_constructor(
+                tag, lambda loader, node: loader.construct_sequence(node)
+                if isinstance(node, yaml.SequenceNode)
+                else loader.construct_mapping(node)
+                if isinstance(node, yaml.MappingNode)
+                else loader.construct_scalar(node),
+            )
+
+        doc = yaml.load(self.compose_path.read_text(encoding='utf-8'), Loader=ComposeLoader)
+        beat = doc['services']['beat']
+        return beat.get('volumes') or []
+
+    def test_beat_mounts_repo_entrypoint_readonly(self):
+        volumes = self._beat_volumes()
+        matching = [v for v in volumes if self.MOUNT_TARGET in str(v)]
+        self.assertTrue(
+            matching,
+            'beat 未挂载仓库 entrypoint，容器仍会用镜像里带 --pidfile 的旧脚本: '
+            f'{volumes}',
+        )
+        self.assertTrue(
+            any(str(v).endswith(':ro') for v in matching),
+            f'entrypoint 挂载必须只读，避免容器写回仓库: {matching}',
+        )
+
+    def test_beat_keeps_inherited_volumes(self):
+        """YAML 合并不合并列表：覆盖 volumes 时不得丢掉密钥与对象存储卷。"""
+        volumes = self._beat_volumes()
+        joined = ' '.join(str(v) for v in volumes)
+        self.assertIn('/run/snsworker-secrets', joined)
+        self.assertIn('/var/lib/snsworker/objects', joined)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -243,6 +243,15 @@ services:
       # beat 分支根本不读它（只 exec celery beat）。beat 只投递不消费，无副作用。
     deploy:
       replicas: 1
+    # entrypoint 以仓库为准（只读 bind-mount），与 community-assets/postgres-entrypoint.sh
+    # 的既有做法一致：beat 分支去掉 --pidfile 只是一行脚本改动，为它全量重建 django
+    # 镜像会把 requirements.txt 的版本区间解析到最新，引入无关的依赖漂移。
+    # 注意 YAML 的 << 合并不合并列表，故这里必须重列 worker-common 的两个卷。
+    # 回归测试：apps/tabtin_django/tests/infra/test_beat_entrypoint.py
+    volumes:
+      - installation-secrets:/run/snsworker-secrets:ro
+      - local-objects:/var/lib/snsworker/objects
+      - ./apps/tabtin_django/docker-entrypoint.sh:/app/apps/tabtin_django/docker-entrypoint.sh:ro
     # 继承来的 healthcheck 是 `celery inspect ping`，那是 worker 探活手段，
     # beat 不是 worker、不响应 ping，必须关掉否则永远 unhealthy。
     healthcheck:
