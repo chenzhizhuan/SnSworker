@@ -128,8 +128,12 @@ except Exception as e:
     ;;
   beat)
     echo "[entrypoint] starting celery beat"
+    # 刻意不传 --pidfile：容器内 beat 是唯一进程（PID 恒为 1），非正常退出会残留
+    # pidfile，而 restart 不清理可写层 → 下次启动读到 pid=1 判定「已有实例在跑」
+    # 立即退出，再留下 pidfile，形成自锁死循环（2026-11-02 线上停摆 8 周）。
+    # 单实例由编排器保证（compose.web.yaml: beat.deploy.replicas=1）。
+    # 回归测试：tests/infra/test_beat_entrypoint.py
     exec celery -A tabtin beat -l info \
-      --pidfile=/tmp/celerybeat.pid \
       --scheduler django_celery_beat.schedulers:DatabaseScheduler
     ;;
   *)
